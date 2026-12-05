@@ -70,12 +70,13 @@ export default function NewQuotation() {
   const blnAiRequested = searchParams.get("mode") === "ai";
   const mode = blnAiRequested && canAI ? "ai" : "manual";
   const isEditMode = !!editId;
-  useEffect(() => {
-    if (isEditMode) return;
-    quotationService.taxDefault()
-      .then((r) => { if (r?.intStatus === 1 && GST_RATES.includes(r.dblDefaultTaxPercent)) setDblTaxPercent(r.dblDefaultTaxPercent); })
-      .catch(() => {});
-  }, [isEditMode]);
+  // GST picker is hidden in the app and new quotations always start at No GST (0), so the last-GST default is off.
+  //   useEffect(() => {
+  //     if (isEditMode) return;
+  //     quotationService.taxDefault()
+  //       .then((r) => { if (r?.intStatus === 1 && GST_RATES.includes(r.dblDefaultTaxPercent)) setDblTaxPercent(r.dblDefaultTaxPercent); })
+  //       .catch(() => {});
+  //   }, [isEditMode]);
   // Arrived from the website editor (?saved=new|1): big Download PDF button + a toast. The PDF is not
   // downloaded automatically (iOS blocks downloads that were not started by a tap).
   const [strJustSaved] = useState(() => {
@@ -1240,7 +1241,7 @@ Example:
 
               {/* Footer - Total (Desktop only, mobile has fixed bar) */}
               <div className="hidden md:flex px-4 py-3 bg-neutral-50 border-t border-neutral-200 items-center justify-between">
-                <span className="flex items-center gap-3"><GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /><span className="text-sm font-medium text-neutral-600">Total ({items.length} items)</span></span>
+                <span className="flex items-center gap-3">{/* GST picker hidden: <GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /> */}<span className="text-sm font-medium text-neutral-600">Total ({items.length} items)</span></span>
                 <span className="text-lg font-bold text-neutral-900">{formatCurrency(grandTotal)}</span>
               </div>
             </div>
@@ -1377,7 +1378,7 @@ Example:
             {/* Row 1: Info + quick actions */}
             <div className="flex items-center gap-3">
               <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2 flex-wrap"><p className="text-[11px] text-neutral-400 leading-none">{items.length} items</p><GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /></div>
+                <div className="flex items-center gap-2 flex-wrap"><p className="text-[11px] text-neutral-400 leading-none">{items.length} items</p>{/* GST picker hidden: <GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /> */}</div>
                 <p className="text-base font-bold text-neutral-900">{formatCurrency(grandTotal)}</p>
               </div>
               <button
@@ -1444,7 +1445,7 @@ Example:
           <div className="px-3 py-2">
             <div className="flex items-center gap-2">
               <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2 flex-wrap"><p className="text-[11px] text-neutral-400 leading-none">{items.length} items</p><GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /></div>
+                <div className="flex items-center gap-2 flex-wrap"><p className="text-[11px] text-neutral-400 leading-none">{items.length} items</p>{/* GST picker hidden: <GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /> */}</div>
                 <p className="text-base font-bold text-neutral-900">{formatCurrency(grandTotal)}</p>
               </div>
               <Button
