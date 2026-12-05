@@ -173,22 +173,30 @@ def fnSendSetupEmails(strEmail: str, strName: str, strBusiness: str, strPhone: s
     try:
         strFirst = fnFirstName(strName)
         strBiz = strBusiness or "-"
+        strProfile = "https://quotelypro.in/profile"
         strUserText = (
             f"Hi {strFirst},\n\n"
-            "Your quotation now shows your business details.\n\n"
-            "To add your logo, UPI QR code and terms, open https://quotelypro.in/profile\n\n"
-            f"Need help? WhatsApp us on {SUPPORT_WHATSAPP_TEXT}: {SUPPORT_WHATSAPP_URL}\n\n"
-            "Quotely"
+            "Thanks for signing up. Your quotations now carry your business details.\n\n"
+            f"Next, add your logo, UPI QR code and terms (log in with the same account): {strProfile}\n\n"
+            "Want to talk directly with our engineer? Reply to this email or WhatsApp "
+            f"{SUPPORT_WHATSAPP_TEXT}: {SUPPORT_WHATSAPP_URL}\n\n"
+            "Quotely Pro"
         )
+        strBtn = ("display:inline-block;background:#111;color:#fff;text-decoration:none;"
+                  "padding:12px 22px;border-radius:8px;font-weight:600")
         strUserHtml = (
+            '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.6;'
+            'color:#222;max-width:520px;margin:0 auto;padding:16px">'
             f"<p>Hi {html.escape(strFirst)},</p>"
-            "<p>Your quotation now shows your business details.</p>"
-            '<p>To add your logo, UPI QR code and terms, open '
-            '<a href="https://quotelypro.in/profile">quotelypro.in/profile</a>.</p>'
-            f'<p>Need help? WhatsApp us on <a href="{SUPPORT_WHATSAPP_URL}">{SUPPORT_WHATSAPP_TEXT}</a>.</p>'
-            "<p>Quotely</p>"
+            "<p>Thanks for signing up. Your quotations now carry your business details.</p>"
+            "<p>Next, add your logo, UPI QR code and terms:</p>"
+            f'<p><a href="{strProfile}" style="{strBtn}">Open my profile</a></p>'
+            '<p style="color:#666;font-size:13px">Log in with the same account you signed up with.</p>'
+            "<p>Want to talk directly with our engineer? Reply to this email or WhatsApp "
+            f'<a href="{SUPPORT_WHATSAPP_URL}">{SUPPORT_WHATSAPP_TEXT}</a>.</p>'
+            "<p>Quotely Pro</p></div>"
         )
-        fnSendInBackground(strEmail, "Your Quotely quotation is ready", strUserText, strUserHtml)
+        fnSendInBackground(strEmail, "Welcome to Quotely Pro: finish your quotation setup", strUserText, strUserHtml)
 
         strWaText = quote(
             f"Hi {strFirst}, this is Anand from Quotely. Your quotation setup is ready. "

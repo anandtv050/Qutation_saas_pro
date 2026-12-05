@@ -178,3 +178,40 @@ def test_health_check_does_not_leak_the_error(monkeypatch):
     monkeypatch.setattr(ClsDatabasepool, "_shared_pool", Pool())
     dct = asyncio.run(ClsDatabasepool().fnHealthCheck())
     assert dct == {"status": "unhealthy", "error": "database unreachable"}
+
+
+# ---------- CC on owner alerts ----------
+
+def test_owner_alert_copies_the_two_hardcoded_addresses(monkeypatch):
+    from app.core import notify
+    assert notify.OWNER_CC == ("anandtv050@gmail.com", "support@co-mate.tech")
+    seen = {}
+    monkeypatch.setattr(notify, "fnSendInBackground", lambda *a, **k: seen.update(args=a, kwargs=k))
+    asyncio.run(notify.fnNotifyOwner("New trial", "Subject"))
+    assert seen["args"][0] == notify.OWNER_EMAIL and seen["kwargs"]["lstCc"] == notify.OWNER_CC
+
+
+def test_cc_is_in_the_header_and_cleaned():
+    objMsg = mailer.fnBuildMessage("owner@example.com", "s", "t", None, "from@example.com",
+                                   ["a@example.com", "A@example.com", "owner@example.com", "bad\r\nBcc: x@y.com", "b@example.com"])
+    assert objMsg["Cc"] == "a@example.com, b@example.com"     # no duplicate, not the To address, bad one dropped
+    assert objMsg["Bcc"] is None
+    assert mailer.fnBuildMessage("owner@example.com", "s", "t", None, "from@example.com")["Cc"] is None  # others: no CC
+
+
+def test_cc_recipients_are_delivered_to(monkeypatch):
+    seen = {}
+
+    class FakeSmtp:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def starttls(self, context=None): pass
+        def login(self, u, p): pass
+        def send_message(self, m): seen["msg"] = m
+
+    monkeypatch.setenv("EMAIL_USER", "from@example.com")
+    monkeypatch.setenv("EMAIL_PASSWORD", "app-password")
+    monkeypatch.setattr(mailer.smtplib, "SMTP", FakeSmtp)
+    mailer._fnSendNow("owner@example.com", "Hi", "t", None, ["c1@example.com", "c2@example.com"])
+    assert seen["msg"]["Cc"] == "c1@example.com, c2@example.com"

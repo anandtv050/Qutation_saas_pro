@@ -35,7 +35,18 @@ def fnCleanAddress(strAddress) -> str | None:
     return strAddress
 
 
-def fnBuildMessage(strTo: str, strSubject: str, strText: str, strHtml: str | None, strFrom: str) -> EmailMessage | None:
+def fnCleanCc(lstCc, strTo: str) -> list[str]:
+    """CC addresses that are plain single addresses, without duplicates and without the main recipient."""
+    lstOut, setSeen = [], {str(strTo or "").strip().lower()}
+    for strAddress in lstCc or ():
+        strClean = fnCleanAddress(strAddress)
+        if strClean and strClean.lower() not in setSeen:
+            setSeen.add(strClean.lower())
+            lstOut.append(strClean)
+    return lstOut
+
+
+def fnBuildMessage(strTo: str, strSubject: str, strText: str, strHtml: str | None, strFrom: str, lstCc=None) -> EmailMessage | None:
     """The email to send, or None when the recipient is not a usable address."""
     strCleanTo = fnCleanAddress(strTo)
     if strCleanTo is None:
@@ -44,13 +55,16 @@ def fnBuildMessage(strTo: str, strSubject: str, strText: str, strHtml: str | Non
     objMsg["Subject"] = fnHeaderValue(strSubject)
     objMsg["From"] = formataddr(("Quotely", strFrom))
     objMsg["To"] = strCleanTo
+    lstCleanCc = fnCleanCc(lstCc, strCleanTo)
+    if lstCleanCc:
+        objMsg["Cc"] = ", ".join(lstCleanCc)  # send_message() delivers to To and Cc
     objMsg.set_content(strText or "")
     if strHtml:
         objMsg.add_alternative(strHtml, subtype="html")
     return objMsg
 
 
-def _fnSendNow(strTo: str, strSubject: str, strText: str, strHtml: str | None) -> None:
+def _fnSendNow(strTo: str, strSubject: str, strText: str, strHtml: str | None, lstCc=None) -> None:
     strHost = (os.getenv("EMAIL_HOST") or "smtp.gmail.com").strip()
     intPort = int(os.getenv("EMAIL_PORT") or 587)
     strUser = (os.getenv("EMAIL_USER") or "").strip()
@@ -58,7 +72,7 @@ def _fnSendNow(strTo: str, strSubject: str, strText: str, strHtml: str | None) -
     if not strUser or not strPassword:
         return  # not configured: skip silently
 
-    objMsg = fnBuildMessage(strTo, strSubject, strText, strHtml, strUser)
+    objMsg = fnBuildMessage(strTo, strSubject, strText, strHtml, strUser, lstCc)
     if objMsg is None:
         logger.warning("Email not sent: the recipient address is not valid.")
         return
@@ -70,21 +84,21 @@ def _fnSendNow(strTo: str, strSubject: str, strText: str, strHtml: str | None) -
         objServer.send_message(objMsg)
 
 
-def _fnSendSafe(strTo: str, strSubject: str, strText: str, strHtml: str | None) -> None:
+def _fnSendSafe(strTo: str, strSubject: str, strText: str, strHtml: str | None, lstCc=None) -> None:
     try:
-        _fnSendNow(strTo, strSubject, strText, strHtml)
+        _fnSendNow(strTo, strSubject, strText, strHtml, lstCc)
     except Exception as e:  # logged, never raised; the password is never part of the message
         logger.warning(f"Email ('{fnHeaderValue(strSubject, 80)}') failed: {type(e).__name__}: {e}")
 
 
-def fnSendInBackground(strTo: str, strSubject: str, strText: str, strHtml: str | None = None) -> None:
+def fnSendInBackground(strTo: str, strSubject: str, strText: str, strHtml: str | None = None, lstCc=None) -> None:
     """Start sending without waiting. Call from async code; returns at once."""
     try:
         objTask = asyncio.get_running_loop().create_task(
-            asyncio.to_thread(_fnSendSafe, strTo, strSubject, strText, strHtml)
+            asyncio.to_thread(_fnSendSafe, strTo, strSubject, strText, strHtml, lstCc)
         )
     except RuntimeError:  # no running loop (should not happen inside the API)
-        _fnSendSafe(strTo, strSubject, strText, strHtml)
+        _fnSendSafe(strTo, strSubject, strText, strHtml, lstCc)
         return
     _lstPending.add(objTask)
     objTask.add_done_callback(_lstPending.discard)
