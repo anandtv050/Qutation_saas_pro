@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from typing import Optional
 
 from app.core.baseSchema import MdlBaseRequest, MdlBaseResponse
@@ -70,6 +70,15 @@ class MdlSavePrintSettingsRequest(MdlBaseRequest):
     # Footer side note (free text, right column next to signature/QR)
     txtFooterSideHtml: Optional[str] = None
 
+    @model_validator(mode="after")
+    def fnRequireSettings(self):
+        # The fields all have defaults, so an empty body would otherwise be a valid save that resets
+        # the saved row to defaults. Refuse it: at least one setting must be sent.
+        lstNotSettings = {"intUserId", "intTargetUserId", "vchModule"}
+        if not (self.model_fields_set - lstNotSettings):
+            raise ValueError("Send the print settings to save")
+        return self
+
 
 # ── Data model returned from DB ─────────────────────────────────
 class MdlPrintSettingsData(BaseModel):
@@ -118,6 +127,9 @@ class MdlPrintSettingsData(BaseModel):
 
     # Footer side note (free text, right column next to signature/QR)
     txtFooterSideHtml: Optional[str] = None
+
+    # True when the user has no saved row: these are the defaults the PDF uses, not saved values
+    blnIsDefault: bool = False
 
 
 # ── Responses ───────────────────────────────────────────────────

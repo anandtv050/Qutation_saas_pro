@@ -1,50 +1,30 @@
-"""Shared QR-code image generation helper.
+"""UPI / payment QR codes, generated in memory.
 
-Used by print_settings (and anything else that needs a QR PNG saved under
-the shared /uploads static mount) so the generation logic lives in one place.
+Nothing is written to disk. The PDF builds the QR from the saved link at render time, so it works on
+hosts with an ephemeral disk (Render) and needs no stored file.
 """
+import io
+
 import qrcode
-from pathlib import Path
 
-# backend/app/core/qr.py -> parents[2] == backend/
-UPLOADS_DIR = Path(__file__).resolve().parents[2] / "uploads"
-QR_SUBDIR = "qrcodes"
+from app.core.logger import getLogger
+
+logger = getLogger()
+MAX_QR_LINK = 1000  # a UPI link is far shorter; a longer one would give an unscannable QR
 
 
-def fnGenerateQrImage(strLink: str, intUserId: int, strModule: str) -> str | None:
-    """Generate a QR PNG for `strLink` and save it under uploads/qrcodes/.
-
-    Filename is deterministic per (user, module) so re-saving overwrites the
-    previous QR instead of accumulating orphaned files.
-
-    Returns the relative path (e.g. "uploads/qrcodes/qr_12_QUOTATION.png"),
-    the same shape as stored vchr_logo_url/vchr_signature_url values, so it
-    can be resolved by ClsPdfGenerator._asset_path_or_url() unchanged.
-    Returns None if strLink is blank.
-    """
-    link = (strLink or "").strip()
-    if not link:
+def fnQrPng(strLink: str) -> bytes | None:
+    """PNG bytes of a QR code for `strLink`, or None if the link is blank, too long or cannot be drawn."""
+    strLink = (strLink or "").strip()
+    if not strLink:
         return None
-
-    qr_dir = UPLOADS_DIR / QR_SUBDIR
-    qr_dir.mkdir(parents=True, exist_ok=True)
-
-    strModule = (strModule or "QUOTATION").upper()
-    filename = f"qr_{intUserId}_{strModule}.png"
-    file_path = qr_dir / filename
-
-    img = qrcode.make(link)
-    img.save(str(file_path))
-
-    return f"uploads/{QR_SUBDIR}/{filename}"
-
-
-def fnDeleteQrImage(intUserId: int, strModule: str) -> None:
-    """Remove a previously generated QR PNG for (user, module), if present."""
-    strModule = (strModule or "QUOTATION").upper()
-    file_path = UPLOADS_DIR / QR_SUBDIR / f"qr_{intUserId}_{strModule}.png"
+    if len(strLink) > MAX_QR_LINK:
+        logger.warning(f"QR not drawn: the link is longer than {MAX_QR_LINK} characters.")
+        return None
     try:
-        if file_path.exists():
-            file_path.unlink()
-    except OSError:
-        pass
+        objBuf = io.BytesIO()
+        qrcode.make(strLink).save(objBuf, format="PNG")
+        return objBuf.getvalue()
+    except Exception as e:  # the PDF just leaves the QR out
+        logger.warning(f"QR not drawn: {type(e).__name__}")
+        return None

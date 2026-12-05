@@ -679,7 +679,7 @@ export default function PrintModelSettings() {
                   <Input value={eff.footer.qr.link} onChange={(e) => updateFooterQr("link", e.target.value)} placeholder="https://..." className="text-sm" />
                   <label className="block text-xs font-medium text-neutral-600 mb-1 mt-3">QR Label</label>
                   <Input value={eff.footer.qr.label} onChange={(e) => updateFooterQr("label", e.target.value)} className="text-sm" />
-                  <p className="text-[10px] text-neutral-400 mt-2">Preview only — the QR image is generated and saved when you click Save Settings.</p>
+                  <p className="text-[10px] text-neutral-400 mt-2">Preview only — The QR code is drawn from this link every time a PDF is made.</p>
                 </Panel>
 
                 <Panel title="Footer Side Note" icon={Landmark}>
@@ -854,7 +854,7 @@ export default function PrintModelSettings() {
                   {eff.footer.footerNote && <p className="text-xs text-neutral-500 mt-2">{eff.footer.footerNote}</p>}
                 </div>
                 <div className="flex flex-col items-end gap-2.5">
-                  {eff.footer.showSignature && (
+                  {eff.footer.showSignature && eff.footer.signatureUrl && (
                     <div className="text-right">
                       <p className="text-xs mb-1.5">Authorized Signature</p>
                       <SafeImage

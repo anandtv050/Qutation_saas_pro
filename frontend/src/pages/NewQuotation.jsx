@@ -6,11 +6,14 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import inventoryService from "@/services/inventoryService";
 import quotationService from "@/services/quotationService";
+import GstPicker from "@/components/setup/GstPicker";
+import CoachMarks from "@/components/CoachMarks";
+import { GST_RATES } from "@/components/setup/setupFields";
 import WhatsAppShareButton from "@/components/WhatsAppShareButton";
 import { useWhatsAppShare } from "@/lib/whatsappShare";
 import pdfService from "@/services/pdfService";
 import aiService from "@/services/aiService";
-import { usePermission } from "@/contexts/PermissionsContext";
+import { usePermission, usePermissions } from "@/contexts/PermissionsContext";
 import NoPermission from "@/components/NoPermission";
 import { funnelEventOnce } from "@/marketing/leadHelper/leadLog";
 import { customPdfLink, trackCustomPdfClick } from "@/lib/customPdfHelp";
@@ -62,8 +65,17 @@ export default function NewQuotation() {
   const canInventory = usePermission("inventory");
   const safeBack = canReports ? "/reports" : "/dashboard";
   const { id: editId } = useParams(); // Get ID from URL for edit mode
-  const mode = searchParams.get("mode") || "ai";
+  // Manual is the default. AI opens only when the URL asks for it (?mode=ai) AND the user has AI access.
+  const { isLoading: isPermLoading } = usePermissions();
+  const blnAiRequested = searchParams.get("mode") === "ai";
+  const mode = blnAiRequested && canAI ? "ai" : "manual";
   const isEditMode = !!editId;
+  useEffect(() => {
+    if (isEditMode) return;
+    quotationService.taxDefault()
+      .then((r) => { if (r?.intStatus === 1 && GST_RATES.includes(r.dblDefaultTaxPercent)) setDblTaxPercent(r.dblDefaultTaxPercent); })
+      .catch(() => {});
+  }, [isEditMode]);
   // Arrived from the website editor (?saved=new|1): big Download PDF button + a toast. The PDF is not
   // downloaded automatically (iOS blocks downloads that were not started by a tap).
   const [strJustSaved] = useState(() => {
@@ -91,7 +103,18 @@ export default function NewQuotation() {
   const [aiBlockMessage, setAiBlockMessage] = useState(null); // shown when quota/permission blocks AI
   const [aiBlockVariant, setAiBlockVariant] = useState("permission");
   const [isProcessing, setIsProcessing] = useState(false);
-  const [showForm, setShowForm] = useState(draft?.showForm ?? mode === "manual" ?? isEditMode);
+  // Keyed on what the URL asks for, not on the resolved mode, so an AI user still lands on the AI screen
+  // once permissions arrive. Users without AI never see it: `mode` stays "manual" for them.
+  const [showForm, setShowForm] = useState(draft?.showForm ?? !blnAiRequested);
+
+  // ?mode=ai without AI access: quietly switch the URL to manual mode, with no upgrade wall.
+  useEffect(() => {
+    if (isEditMode || !blnAiRequested || canAI || isPermLoading) return;
+    const params = new URLSearchParams(searchParams);
+    params.set("mode", "manual");
+    setShowForm(true);
+    navigate(`/quotations/new?${params.toString()}`, { replace: true });
+  }, [isEditMode, blnAiRequested, canAI, isPermLoading, searchParams, navigate]);
 
   const [customerName, setCustomerName] = useState(draft?.customerName || "");
   const [customerPhone, setCustomerPhone] = useState(draft?.customerPhone || "");
@@ -173,6 +196,7 @@ export default function NewQuotation() {
           setCustomerName(q.strCustomerName || "");
           setCustomerPhone(q.strCustomerPhone || "");
           setCustomerAddress(q.strCustomerAddress || "");
+          setDblTaxPercent(Number(q.dblTaxPercent ?? 0));
 
           // Transform items to UI format
           const uiItems = (q.lstItems || []).map(item => ({
@@ -272,6 +296,10 @@ export default function NewQuotation() {
   });
 
   const total = items.reduce((sum, item) => sum + (item.qty * item.rate), 0);
+  // GST: new quotations start at the global default; a saved quotation keeps its own rate.
+  const [dblTaxPercent, setDblTaxPercent] = useState(0);
+  const taxAmount = Math.round(total * dblTaxPercent) / 100;
+  const grandTotal = total + taxAmount;
 
   // Check for custom items with zero rate (needs attention)
   const hasZeroRateItems = items.some(item => item.rate === 0);
@@ -576,6 +604,7 @@ export default function NewQuotation() {
           strCustomerName: customerName,
           strCustomerPhone: customerPhone || null,
           strCustomerAddress: customerAddress || null,
+          dblTaxPercent: dblTaxPercent,
           lstItems: lstItems
         });
       } else {
@@ -585,6 +614,7 @@ export default function NewQuotation() {
           strCustomerPhone: customerPhone || null,
           strCustomerAddress: customerAddress || null,
           strStatus: 'draft',
+          dblTaxPercent: dblTaxPercent,
           lstItems: lstItems
         });
       }
@@ -668,35 +698,17 @@ export default function NewQuotation() {
     );
   }
 
-  // AI Input Screen — show a "no permission" message if user lacks AI access,
-  // otherwise render the normal AI input UI.
-  if (!showForm && mode === "ai" && !isEditMode && !canAI) {
+  // ?mode=ai while permissions are still loading: a neutral loader, never the AI screen or an upgrade wall.
+  if (blnAiRequested && !canAI && isPermLoading && !isEditMode) {
     return (
-      <div className="p-4 md:p-6 max-w-2xl mx-auto">
-        <div className="flex items-center gap-3 mb-6">
-          <button onClick={() => navigate("/dashboard")} className="p-2 -ml-2 hover:bg-neutral-100 rounded-lg">
-            <ArrowLeft className="w-5 h-5 text-neutral-600" />
-          </button>
-          <h1 className="text-lg font-semibold text-neutral-900">Quick Create</h1>
-        </div>
-        <NoPermission
-          moduleKey="ai"
-          moduleName="Quick Create"
-          message="Your plan doesn't include AI Quick Create. Switch to manual mode to add items by hand, or contact admin to upgrade."
-          compact
-        />
-        <div className="mt-6 flex justify-center">
-          <Button
-            onClick={() => navigate("/quotations/new?mode=manual")}
-            className="bg-neutral-900 hover:bg-neutral-800 text-white"
-          >
-            Switch to Manual Mode
-          </Button>
-        </div>
+      <div className="p-4 md:p-6 flex items-center justify-center min-h-[400px]">
+        <Loader2 className="w-8 h-8 text-neutral-400 animate-spin" aria-label="Loading" />
       </div>
     );
   }
-  if (!showForm && mode === "ai" && !isEditMode && canAI) {
+
+  // AI input screen: only reachable with ?mode=ai and AI access (see `mode` above).
+  if (!showForm && mode === "ai" && !isEditMode) {
     return (
       <div className="p-4 md:p-6 max-w-2xl mx-auto">
         <div className="flex items-center gap-3 mb-6">
@@ -865,7 +877,7 @@ Example:
                   year: "numeric",
                 })}
               </div>
-              <p className="text-lg font-bold text-neutral-900">{formatCurrency(total)}</p>
+              <p className="text-lg font-bold text-neutral-900">{formatCurrency(grandTotal)}</p>
             </div>
           </div>
         ) : (
@@ -882,6 +894,7 @@ Example:
             Change the customer name and quantities, then download the PDF.
           </p>
         )}
+        {isEditMode && strJustSaved === "new" && <CoachMarks />}
         {isEditMode && strJustSaved && (
           <div className="mt-3 rounded-2xl border border-green-200 bg-green-50 p-4" data-qe="saved-banner">
             <p className="text-sm font-semibold text-green-900">Your quotation is saved.</p>
@@ -1227,8 +1240,8 @@ Example:
 
               {/* Footer - Total (Desktop only, mobile has fixed bar) */}
               <div className="hidden md:flex px-4 py-3 bg-neutral-50 border-t border-neutral-200 items-center justify-between">
-                <span className="text-sm font-medium text-neutral-600">Total ({items.length} items)</span>
-                <span className="text-lg font-bold text-neutral-900">{formatCurrency(total)}</span>
+                <span className="flex items-center gap-3"><GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /><span className="text-sm font-medium text-neutral-600">Total ({items.length} items)</span></span>
+                <span className="text-lg font-bold text-neutral-900">{formatCurrency(grandTotal)}</span>
               </div>
             </div>
           )}
@@ -1364,8 +1377,8 @@ Example:
             {/* Row 1: Info + quick actions */}
             <div className="flex items-center gap-3">
               <div className="flex-1 min-w-0">
-                <p className="text-[11px] text-neutral-400 leading-none">{items.length} items</p>
-                <p className="text-base font-bold text-neutral-900">{formatCurrency(total)}</p>
+                <div className="flex items-center gap-2 flex-wrap"><p className="text-[11px] text-neutral-400 leading-none">{items.length} items</p><GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /></div>
+                <p className="text-base font-bold text-neutral-900">{formatCurrency(grandTotal)}</p>
               </div>
               <button
                 onClick={handlePrint}
@@ -1431,8 +1444,8 @@ Example:
           <div className="px-3 py-2">
             <div className="flex items-center gap-2">
               <div className="flex-1 min-w-0">
-                <p className="text-[11px] text-neutral-400 leading-none">{items.length} items</p>
-                <p className="text-base font-bold text-neutral-900">{formatCurrency(total)}</p>
+                <div className="flex items-center gap-2 flex-wrap"><p className="text-[11px] text-neutral-400 leading-none">{items.length} items</p><GstPicker value={dblTaxPercent} onChange={setDblTaxPercent} /></div>
+                <p className="text-base font-bold text-neutral-900">{formatCurrency(grandTotal)}</p>
               </div>
               <Button
                 onClick={handleSave}

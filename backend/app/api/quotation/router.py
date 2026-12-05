@@ -184,6 +184,25 @@ async def fnUpdateWarranty(
         )
 
 
+@router.post("/tax-default")
+async def fnTaxDefault(objContext = Depends(fnRequireModule("quotation"))):
+    """The GST % a new quotation starts with: the GST % of this user's most recent quotation, 0 if they have none.
+    Only the rates the editor offers are returned; anything else gives 0. (The website editor keeps its own 18%.)"""
+    async with objContext.objPool.acquire() as conn:
+        dblStored = await conn.fetchval(
+            "SELECT dbl_tax_percent FROM tbl_quotation WHERE fk_bint_user_id = $1 "
+            "ORDER BY tim_created_at DESC NULLS LAST, pk_bint_quotation_id DESC LIMIT 1",
+            objContext.intUserId,
+        )
+    try:
+        dblRate = float(dblStored or 0)
+    except (TypeError, ValueError):
+        dblRate = 0.0
+    if dblRate not in (0.0, 5.0, 12.0, 18.0, 28.0):
+        dblRate = 0.0
+    return {"intStatus": 1, "dblDefaultTaxPercent": dblRate}
+
+
 @router.post("/delete", response_model=MdlDeleteQuotationResponse)
 async def fnDeleteQuotation(
     mdlDeleteQuotationRequest: MdlDeleteQuotationRequest,

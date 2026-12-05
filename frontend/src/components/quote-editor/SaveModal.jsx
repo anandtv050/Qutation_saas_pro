@@ -75,6 +75,11 @@ export default function SaveModal({ draft, tradeKey, tradeLabel, onPatch, onClos
       } catch {
         // ignore
       }
+      // A new account still needs the setup screen first (business details are required there).
+      if (!res.onboardingFinished && res.quotationId) {
+        window.location.assign(`/welcome?q=${res.quotationId}`);
+        return;
+      }
       window.location.assign(res.quotationId ? `/quotations/edit/${res.quotationId}?saved=${blnNewUser ? "new" : "1"}` : "/dashboard");
     } catch (e) {
       refBusy.current = false;

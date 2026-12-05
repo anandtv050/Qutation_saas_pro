@@ -70,3 +70,6 @@ coverage/
 # database (tbl_user_asset); never commit customer files.
 backend/uploads/
 uploads/
+
+# Local key file (never commit)
+keyyyyyyyy

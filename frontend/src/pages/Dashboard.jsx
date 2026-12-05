@@ -5,6 +5,8 @@ import dashboardService from "@/services/dashboardService";
 import subscriptionService from "@/services/subscriptionService";
 import { usePermission } from "@/contexts/PermissionsContext";
 import GettingStartedCard from "@/components/GettingStartedCard";
+import SetupBanner from "@/components/SetupBanner";
+import HomeQuotations from "@/components/HomeQuotations";
 
 export default function Dashboard() {
   const [userName, setUserName] = useState("");
@@ -87,6 +89,7 @@ export default function Dashboard() {
           <h1 className="text-xl font-semibold text-neutral-900">{userName || "User"}</h1>
         </div>
 
+        {!isAdmin && <SetupBanner />}
         {!isAdmin && <GettingStartedCard />}
 
         {/* Subscription Banner */}
@@ -240,6 +243,9 @@ export default function Dashboard() {
             </div>
           </Link>
         )}
+
+        {/* My quotations: the newest few; the full list is in Reports */}
+        {canQuotation && <HomeQuotations canReports={canReports} />}
 
         {/* Admin Quick Link */}
         {isAdmin && (

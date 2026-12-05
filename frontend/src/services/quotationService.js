@@ -2,6 +2,15 @@ import api from "@/lib/api";
 
 const quotationService = {
     /**
+     * GST % a new quotation starts with (the global default, 18 unless changed).
+     * ENDPOINT: POST /quotation/tax-default -> { intStatus, dblDefaultTaxPercent }
+     */
+    taxDefault: async () => {
+        const response = await api.post('/quotation/tax-default');
+        return response.data;
+    },
+
+    /**
      * Get all quotations (list view - summary only)
      *
      * ENDPOINT: POST /quotation/list

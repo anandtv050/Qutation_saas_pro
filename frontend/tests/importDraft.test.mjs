@@ -47,11 +47,14 @@ function makeWorld(opts = {}) {
       return { ok: true, id };
     },
     listQuotations: async () => { w.calls.push("listQuotations"); return w.quotations.map((q) => ({ ...q })); },
-    addQuotation: async ({ customerName, items }) => {
+    addQuotation: async ({ customerName, items, taxPercent }) => {
       w.calls.push("addQuotation");
       if (w.failQuotationAdd > 0) { w.failQuotationAdd--; throw new Error("server error"); }
       const id = w.nextId++;
-      w.quotations.push({ id, customerName, itemCount: items.length, total: items.reduce((s, i) => s + i.qty * i.rate, 0), date: "2026-10-27", items });
+      // Like the real list: the stored total includes GST (default 18%).
+      const sub = items.reduce((s, i) => s + i.qty * i.rate, 0);
+      const tax = Math.round((sub * (taxPercent ?? 18)) / 100 * 100) / 100;
+      w.quotations.push({ id, customerName, itemCount: items.length, total: sub + tax, date: "2026-10-27", items, taxPercent: taxPercent ?? 18 });
       if (w.dropQuotationResponse > 0) { w.dropQuotationResponse--; throw new Error("timeout"); }
       return { id };
     },
@@ -80,10 +83,13 @@ test("happy path: items added, quotation linked to them, profile + finish, draft
   assert.equal(w.inventory.length, 3);
   assert.equal(w.quotations.length, 1);
   assert.ok(w.quotations[0].items.every((i) => i.inventoryId), "every line links to a catalogue item");
-  assert.equal(w.quotations[0].total, 4 * 1950 + 2 * 640 + 500);
+  // subtotal 4*1950 + 2*640 + 500 = 9,580; the editor default GST 18% (1,724.40) is added
+  assert.equal(w.quotations[0].total, 11304.4, "stored total includes 18% GST");
+  assert.equal(w.quotations[0].taxPercent, 18);
   assert.equal(w.profile, "Sree Electricals");
   assert.ok(!w.calls.includes("savePrintSettings"), "no print settings are written");
-  assert.equal(w.finished, 1);
+  // The import does not close setup any more: the /welcome screen does, after the PDF is downloaded.
+  assert.equal(w.finished, 0);
   assert.equal(w.draftCleared, true);
   assert.equal(w.imported["draft-1"], r.quotationId);
   assert.deepEqual(w.state, {}, "per-draft state is cleaned up");
@@ -146,7 +152,7 @@ test("quotation create fails: nothing is half-done, the retry resumes and create
   assert.equal(w.inventory.length, 3, "no duplicate catalogue items on retry");
   assert.equal(w.calls.filter((c) => c.startsWith("addInventory")).length, 0, "items resumed from saved progress");
   assert.equal(r.alreadyImported, false);
-  assert.equal(w.finished, 1);
+  assert.equal(w.finished, 0);
 });
 
 test("lost response: the quotation exists but we never saw its id -> the retry adopts it, no duplicate", async () => {
@@ -173,11 +179,11 @@ test("existing account: business name is not overwritten, no onboarding finish c
   assert.ok(!w.calls.includes("savePrintSettings"));
 });
 
-test("no business name typed: profile is not called but onboarding is still finished", async () => {
+test("no business name typed: profile is not called and the import leaves setup open for /welcome", async () => {
   const { w, deps } = makeWorld();
   await importDraft(draftOf({ business: "" }), newUser, deps);
   assert.equal(w.profile, null);
-  assert.equal(w.finished, 1);
+  assert.equal(w.finished, 0);
 });
 
 test("profile/finish failures are warnings, the quotation is still saved and returned", async () => {
@@ -233,4 +239,17 @@ test("amount formats match the real PDF (Rs. prefix, 0 decimals per row, 2 for t
   assert.equal(formatQty("2.50"), "2.5");
   assert.equal(formatQty("4"), "4");
   assert.equal(grandTotal([{ qty: "2", rate: "10.5" }, { qty: "", rate: "7" }]), 21);
+});
+
+test("GST the visitor picked is saved on the quotation; 0% means no tax", async () => {
+  const { w, deps } = makeWorld();
+  await importDraft(draftOf({ taxPercent: 0 }), newUser, deps);
+  assert.equal(w.quotations[0].taxPercent, 0);
+  assert.equal(w.quotations[0].total, 9580, "no GST: total is the subtotal");
+});
+
+test("an unknown GST rate falls back to the default 18%", async () => {
+  const { w, deps } = makeWorld();
+  await importDraft(draftOf({ taxPercent: 7 }), newUser, deps);
+  assert.equal(w.quotations[0].taxPercent, 18);
 });

@@ -6,8 +6,8 @@ from app.api.print_settings.schema import (
     MdlPrintSettingsData,
     MdlColumnConfig,
 )
+from app.api.print_settings.defaults import fnDefaultPrintSettings
 from app.core.logger import getUserLogger
-from app.core.qr import fnGenerateQrImage, fnDeleteQrImage
 
 
 class ClsPrintSettingsService:
@@ -66,13 +66,24 @@ class ClsPrintSettingsService:
             )
 
         if not row:
-            return MdlPrintSettingsResponse(
-                intStatus=ResponseStatus.NO_DATA,
-                strStatus=ResponseStatus.NO_DATA_STR,
-                intStatusCode=ResponseStatus.HTTP_OK,
-                strMessage=f"No print settings found for {strModule}. Using defaults.",
-                data=None,
-            )
+            if strModule.upper() != "QUOTATION":
+                return MdlPrintSettingsResponse(
+                    intStatus=ResponseStatus.NO_DATA,
+                    strStatus=ResponseStatus.NO_DATA_STR,
+                    intStatusCode=ResponseStatus.HTTP_OK,
+                    strMessage=f"No print settings found for {strModule}. Using defaults.",
+                    data=None,
+                )
+            # QUOTATION with no saved row: the same defaults the PDF draws (and a new row would get).
+            async with self.objPool.acquire() as conn:
+                blnGoogleOnly = await conn.fetchval(
+                    "SELECT vchr_google_sub IS NOT NULL AND vchr_password_hash IS NULL "
+                    "FROM tbl_user WHERE pk_bint_user_id = $1", self.intUserId)
+            dctRow = fnDefaultPrintSettings(bool(blnGoogleOnly))
+            dctRow.update({"pk_bint_print_model_settings_id": 0, "fk_bint_user_id": self.intUserId, "vchr_module": "QUOTATION"})
+            objData = self._row_to_data(dctRow)
+            objData.blnIsDefault = True
+            return MdlPrintSettingsResponse(strMessage="No saved print settings yet. Showing the defaults.", data=objData)
 
         return MdlPrintSettingsResponse(
             strMessage="Print settings loaded.",
@@ -87,13 +98,8 @@ class ClsPrintSettingsService:
 
         strModule = (mdlReq.vchModule or "QUOTATION").upper()
 
-        # QR image is server-generated (not client-supplied) — regenerate on
-        # save when enabled+linked, otherwise drop any previously saved file.
-        if mdlReq.blnQrEnabled and mdlReq.vchQrLink:
-            qr_image_path = fnGenerateQrImage(mdlReq.vchQrLink, self.intUserId, strModule)
-        else:
-            fnDeleteQrImage(self.intUserId, strModule)
-            qr_image_path = None
+        # The QR is drawn from vchr_qr_link when the PDF is made, so no image file is written.
+        qr_image_path = None
 
         async with self.objPool.acquire() as conn:
             row = await conn.fetchrow(

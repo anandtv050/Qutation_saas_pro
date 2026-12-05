@@ -1,4 +1,4 @@
-import { PDF_ACCENT, PDF_BRAND, PDF_TABLE_HEAD, formatQty, formatRs0, formatRs2, grandTotal, lineAmount, numberOf } from "./draft.js";
+import { PDF_ACCENT, PDF_BRAND, PDF_TABLE_HEAD, formatQty, formatRs0, formatRs2, grandTotal, lineAmount, numberOf, taxOf } from "./draft.js";
 
 // Live preview of the PDF a new account gets by default (no print settings are written): the default
 // colours (dark navy title and business name, blue accent rule, slightly lighter navy table header),
@@ -10,7 +10,9 @@ const MUTED = "#64748B";
 
 const todayIso = () => new Date().toLocaleDateString("en-CA");
 
-export default function QuotePreview({ business, customerName, customerPhone, items }) {
+export default function QuotePreview({ business, customerName, customerPhone, items, taxPercent = 0 }) {
+  const dblSubtotal = grandTotal(items);
+  const dblTax = taxOf(dblSubtotal, taxPercent);
   const strBusiness = business.trim();
 
   return (
@@ -73,9 +75,23 @@ export default function QuotePreview({ business, customerName, customerPhone, it
           </table>
 
           <div className="mt-3 flex justify-end">
-            <div className="flex items-center justify-between gap-6 rounded-md border px-3 py-2" style={{ borderColor: BORDER }}>
-              <span className="text-[12px] font-bold">Grand Total</span>
-              <span data-qe="preview-total" className="text-[12px] font-bold tabular-nums" style={{ color: PDF_BRAND }}>{formatRs2(grandTotal(items))}</span>
+            <div className="w-full max-w-[260px] rounded-md border px-3 py-2" style={{ borderColor: BORDER }}>
+              {taxPercent > 0 && (
+                <>
+                  <div className="flex items-center justify-between gap-6 text-[12px]">
+                    <span>Subtotal</span>
+                    <span className="tabular-nums" data-qe="preview-subtotal">{formatRs2(dblSubtotal)}</span>
+                  </div>
+                  <div className="mt-1 flex items-center justify-between gap-6 text-[12px]">
+                    <span>GST @ {taxPercent}%</span>
+                    <span className="tabular-nums" data-qe="preview-tax">{formatRs2(dblTax)}</span>
+                  </div>
+                </>
+              )}
+              <div className="mt-1 flex items-center justify-between gap-6">
+                <span className="text-[12px] font-bold">Grand Total</span>
+                <span data-qe="preview-total" className="text-[12px] font-bold tabular-nums" style={{ color: PDF_BRAND }}>{formatRs2(dblSubtotal + dblTax)}</span>
+              </div>
             </div>
           </div>
         </div>

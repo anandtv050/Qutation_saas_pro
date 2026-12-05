@@ -48,11 +48,12 @@ export function makeImportDeps(strCategory) {
       }));
     },
 
-    addQuotation: async ({ customerName, customerPhone, items }) => {
+    addQuotation: async ({ customerName, customerPhone, items, taxPercent }) => {
       const res = await quotationService.add({
         strCustomerName: customerName,
         strCustomerPhone: customerPhone || null,
         strStatus: "draft",
+        dblTaxPercent: taxPercent,
         lstItems: items.map((it, i) => ({
           intInventoryId: it.inventoryId, strItemName: it.name, strUnit: it.unit, dblQuantity: it.qty, dblUnitPrice: it.rate, intSortOrder: i,
         })),

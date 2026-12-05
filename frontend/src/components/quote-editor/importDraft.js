@@ -1,5 +1,5 @@
 // Turns the website draft into real records in the signed-in user's account, using only the
-// existing APIs (inventory list/add, quotation list/add, onboarding profile/finish).
+// existing APIs (inventory list/add, quotation list/add, business name on the profile).
 //
 // Safe to run again after any failure:
 //   * progress is stored per draftId, so a retry resumes where the last attempt stopped;
@@ -11,6 +11,8 @@
 // Catalogue problems never block the quotation: the line is saved by name without a link.
 //
 // Pure module: everything that touches the network or storage is passed in as `deps`.
+
+import { DEFAULT_TAX_PERCENT, GST_CHOICES, taxOf } from "./draft.js";
 
 export class ImportError extends Error {}
 
@@ -75,6 +77,8 @@ export async function importDraft(draft, ctx, deps) {
   const strCustomer = String(draft.customerName ?? "").trim();
   if (!strCustomer) throw new ImportError("Add the customer's name.");
   if (!lstClean.length) throw new ImportError("Add at least one item.");
+  // GST the visitor picked in the editor. Anything else falls back to the default rate.
+  const dblTaxPercent = GST_CHOICES.includes(Number(draft.taxPercent)) ? Number(draft.taxPercent) : DEFAULT_TAX_PERCENT;
 
   // 1. Catalogue (best effort) -------------------------------------------------------------
   let lstExisting = [];
@@ -118,7 +122,8 @@ export async function importDraft(draft, ctx, deps) {
       // An earlier attempt sent the request but we never saw the answer. Adopt its result.
       try {
         const lstQ = await deps.listQuotations();
-        const dblTotal = expectedTotal(lstClean);
+        const dblSubtotal = expectedTotal(lstClean);
+        const dblTotal = dblSubtotal + taxOf(dblSubtotal, dblTaxPercent);
         const setDates = new Set([deps.today(), deps.todayUtc?.()].filter(Boolean));
         const hit = lstQ.find(
           (q) => norm(q.customerName) === norm(strCustomer) && q.itemCount === lstClean.length && Math.abs(q.total - dblTotal) < 0.01 && setDates.has(q.date)
@@ -136,6 +141,7 @@ export async function importDraft(draft, ctx, deps) {
         res = await deps.addQuotation({
           customerName: strCustomer,
           customerPhone: String(draft.customerPhone ?? "").trim(),
+          taxPercent: dblTaxPercent,
           items: lstClean.map((it) => ({ ...it, inventoryId: state.itemIds[itemKey(it.name, it.unit, it.rate)] || null })),
         });
       } catch (e) {
@@ -158,19 +164,11 @@ export async function importDraft(draft, ctx, deps) {
     }
     save();
   }
-  if (!state.finishDone && ctx.needsOnboarding) {
-    try {
-      await deps.finishOnboarding();
-      state.finishDone = true;
-    } catch {
-      // the server flag stays set: the setup screen may appear once on the next sign-in
-    }
-    save();
-  }
+  // A new account is not marked as finished here: the setup screen (/welcome) comes next and closes it.
 
   // 4. Done: remember it, drop the draft ----------------------------------------------------
   deps.markImported(draft.id, state.quotationId);
   deps.clearDraft();
   deps.clearState(strStateKey);
-  return { quotationId: state.quotationId, warnings: lstWarnings, alreadyImported: false, onboardingFinished: state.finishDone || !ctx.needsOnboarding };
+  return { quotationId: state.quotationId, warnings: lstWarnings, alreadyImported: false, onboardingFinished: !ctx.needsOnboarding };
 }

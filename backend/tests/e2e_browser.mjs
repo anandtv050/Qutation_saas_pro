@@ -165,7 +165,12 @@ async function run(label, w, h, mobile, port) {
     await until(cdp, hasText("Your quotation is ready"), "wizard step 3");
     check(await cdp.eval(`${hasText("Send your logo on WhatsApp")} && !${hasText("Choose logo image")}`), "logo upload is hidden: step 3 says to send the logo on WhatsApp");
     await shot(cdp, `${tag}-5-wizard-3`);
-    await cdp.eval(clickText("Open my quotation"));
+    // Finish screen: exactly one button (the sample quotation exists, so it reads "Open my quotation"),
+    // and no WhatsApp share or help link.
+    const intFinishButtons = await cdp.eval(`[...document.querySelectorAll('button,a')].filter(e=>e.offsetParent!==null && /Open my quotation|Make a quotation/.test(e.textContent)).length`);
+    check(intFinishButtons === 1, `one finish button on the ready screen (found ${intFinishButtons})`);
+    check(await cdp.eval(`!${hasText("Share on WhatsApp")} && !${hasText("Need help? WhatsApp us")}`), "no WhatsApp share or help link on the finish screen");
+    check(await cdp.eval(clickText("Open my quotation")), "single finish button clicked");
 
     // Finish: sample quotation opens with the hint
     await until(cdp, `location.pathname.startsWith('/quotations/edit/') && ${hasText("Change the customer name and quantities, then download the PDF.")}`, "sample quotation + hint", 30000);

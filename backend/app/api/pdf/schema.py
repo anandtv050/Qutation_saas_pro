@@ -16,6 +16,7 @@ class MdlQuotationPDFRequest(BaseModel):
     strQuotationDate: Optional[str] = None
     strQuotationNumber: Optional[str] = None
     lstItems: Optional[List[MdlPDFItem]] = None
+    dblTaxPercent: Optional[float] = None   # used only without intQuotationId (saved quotations read their own)
     blnIncludeInfoPage: bool = True
 
 

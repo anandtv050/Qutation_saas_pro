@@ -336,6 +336,11 @@ def _fnBuildApp(strToken: str) -> Application:
 
 async def fnStartBot() -> None:
     global _objApp
+    # Off unless TELEGRAM_POLLING=true. Two processes polling one token (e.g. Render and a local run)
+    # make Telegram answer "Conflict: terminated by other getUpdates", so only one should set this.
+    if (os.getenv("TELEGRAM_POLLING") or "").strip().lower() not in ("1", "true", "yes"):
+        logger.info("TELEGRAM_POLLING is not true — Telegram polling disabled.")
+        return
     strToken = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
     if not strToken:
         logger.info("TELEGRAM_BOT_TOKEN not set — Telegram bot disabled.")

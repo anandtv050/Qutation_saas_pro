@@ -60,6 +60,33 @@ class ClsDatabasepool:
         
         return ClsDatabasepool._shared_pool
     
+    async def fnGetPoolStats(self) -> dict:
+        """Pool size for /health. Does not create the pool."""
+        objPool = ClsDatabasepool._shared_pool
+        if objPool is None:
+            return {"status": "not_initialized"}
+        return {
+            "status": "initialized",
+            "size": objPool.get_size(),
+            "idle": objPool.get_idle_size(),
+            "max_size": objPool.get_max_size(),
+        }
+
+    async def fnHealthCheck(self) -> dict:
+        """Run SELECT 1 so /health also keeps the connection warm. Never raises."""
+        objPool = ClsDatabasepool._shared_pool
+        if objPool is None:
+            return {"status": "unhealthy", "error": "pool not initialized"}
+        try:
+            async with objPool.acquire() as conn:
+                await conn.fetchval("SELECT 1")
+            return {"status": "healthy"}
+        except Exception as e:
+            # /health is public: log the detail, return nothing about hosts, users or the driver.
+            from app.core.logger import getLogger
+            getLogger().error(f"Database health check failed: {type(e).__name__}: {e}")
+            return {"status": "unhealthy", "error": "database unreachable"}
+
     async def fnStartUp(self)-> None:
         if ClsDatabasepool._shared_pool is  None:
             ClsDatabasepool._shared_pool = await self.fnCreatePool()

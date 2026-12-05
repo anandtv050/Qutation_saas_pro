@@ -4,6 +4,7 @@ import { getPage, INDUSTRY_PAGES } from "@/marketing/pages";
 import { industryKeyOfSlug } from "@/marketing/site";
 import { funnelEvent } from "@/marketing/leadHelper/leadLog";
 import QuotePreview from "./QuotePreview.jsx";
+import GstPicker from "@/components/setup/GstPicker";
 import AddItemSheet from "./AddItemSheet.jsx";
 import {
   emptyDraft, formatRs0, formatRs2, grandTotal, lineAmount, loadDraft, makeItem, MAX_ITEMS, namedItems, numberOf, saveDraft, starterItems,
@@ -268,7 +269,10 @@ export default function QuoteEditor({ page = null, mode = "industry" }) {
             <button type="button" data-qe="add-item" onClick={() => setBlnSheet(true)} disabled={draft.items.length >= MAX_ITEMS} className="mt-2 w-full min-h-[44px] text-sm font-semibold text-neutral-900 border border-dashed border-neutral-400 rounded-xl hover:border-black disabled:opacity-50">
               + Add item
             </button>
-            <p className="mt-2 text-sm text-neutral-600">{draft.items.length} {draft.items.length === 1 ? "item" : "items"} · <span className="font-semibold text-neutral-900 tabular-nums" data-qe="form-total">{formatRs2(dblTotal)}</span></p>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm text-neutral-600">{draft.items.length} {draft.items.length === 1 ? "item" : "items"} · <span className="font-semibold text-neutral-900 tabular-nums" data-qe="form-total">{formatRs2(dblTotal)}</span></p>
+              <GstPicker value={draft.taxPercent} onChange={(n) => patch({ taxPercent: n })} />
+            </div>
           </div>
         </div>
 
@@ -278,7 +282,7 @@ export default function QuoteEditor({ page = null, mode = "industry" }) {
             {saveButton("save")}
             {strError && <p role="alert" className="mt-2 text-sm text-red-600" data-qe="save-error">{strError}</p>}
           </div>
-          <QuotePreview business={draft.business} customerName={draft.customerName} customerPhone={draft.customerPhone} items={draft.items} />
+          <QuotePreview business={draft.business} customerName={draft.customerName} customerPhone={draft.customerPhone} items={draft.items} taxPercent={draft.taxPercent} />
         </div>
       </div>
 

@@ -22,6 +22,11 @@ from fastapi import HTTPException, UploadFile
 from starlette.concurrency import run_in_threadpool
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from app.core.logger import getLogger
+from app.core.storage import fnStorageEnabled, fnUploadPublicPng
+
+logger = getLogger()
+
 UPLOADS_DIR = Path(__file__).resolve().parents[3] / "uploads"
 
 MAX_BYTES = 2 * 1024 * 1024          # 2 MB raw upload
@@ -126,6 +131,16 @@ async def fnStoreAsset(objPool, intUserId: int, strKind: str, strModule: str, ob
 
     bytRaw = await fnReadLimited(objFile)
     bytPng = await run_in_threadpool(fnProcessImage, bytRaw, intMaxSide)
+
+    # Logos and signatures go to Supabase Storage when it is configured, so they survive redeploys. The URL is stored.
+    if strKind in ("logo", "signature") and fnStorageEnabled():
+        strName = f"{strPrefix}_{uuid.uuid4().hex[:8]}" if strKind == "signature" else f"{strModule}_{uuid.uuid4().hex[:8]}"
+        strObject = f"{intUserId}/{strName}.png"
+        try:
+            return await fnUploadPublicPng(strObject, bytPng)
+        except Exception as e:
+            logger.error(f"{strKind} upload to storage failed for user {intUserId}: {e}")
+            raise HTTPException(status_code=502, detail=f"Could not save the {strKind} right now. Please try again.")
 
     strName = f"{strPrefix}_{intUserId}_{strModule}_{uuid.uuid4().hex[:8]}.png"
     fnSaveAtomic(UPLOADS_DIR / strFolder / strName, bytPng)

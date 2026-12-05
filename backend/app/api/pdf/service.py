@@ -12,11 +12,112 @@ from reportlab.platypus import (
     HRFlowable,
     Image,
 )
+from reportlab.pdfgen import canvas as rl_canvas
 from fastapi.responses import StreamingResponse
+import html as _html
 import io
 import json
+from xml.sax.saxutils import escape as _xml_escape
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+from datetime import date as _date, datetime as _datetime, timedelta
+from functools import partial
+
+from app.api.print_settings.defaults import DEFAULT_PRINT_SETTINGS, fnDefaultPrintSettings
+from app.core.logger import getLogger
+
+logger = getLogger()
+from app.core.storage import fnFetchRemoteImage
+from app.core.qr import fnQrPng
+from app.core.colours import fnInkOnWhite, fnTextOnFill
+
+
+def fnFormatDocDate(val):
+    """DD-MM-YYYY for a date or a YYYY-MM-DD string. Empty stays empty; other text is kept as given."""
+    if val is None or str(val).strip() == "":
+        return ""
+    if isinstance(val, (_date, _datetime)):
+        return val.strftime("%d-%m-%Y")
+    strVal = str(val).strip()
+    try:
+        return _date.fromisoformat(strVal[:10]).strftime("%d-%m-%Y")
+    except ValueError:
+        return strVal
+
+
+def _fnAsDate(val):
+    """A date from a date, datetime or YYYY-MM-DD text. None when there is none."""
+    if isinstance(val, _datetime):
+        return val.date()
+    if isinstance(val, _date):
+        return val
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return _date.fromisoformat(str(val).strip()[:10])
+    except ValueError:
+        return None
+
+
+def fnValidTillDisplay(datValidUntil, datQuotation) -> str:
+    """"Valid till" for the print: the saved date, else the quotation date + 10 days. Display only, never saved."""
+    if datValidUntil:
+        return fnFormatDocDate(datValidUntil)
+    datBase = _fnAsDate(datQuotation)
+    return (datBase + timedelta(days=10)).strftime("%d-%m-%Y") if datBase else ""
+
+
+def fnUpiPayeeId(strLink) -> str:
+    """The UPI ID (pa=) from a saved UPI link, or "" when there is none."""
+    if not strLink:
+        return ""
+    return (parse_qs(urlparse(str(strLink)).query).get("pa") or [""])[0]
+
+
+class _PageNumberCanvas(rl_canvas.Canvas):
+    """Quotation pages: a thin rule, phone (and email if shown) on the left and "Page x of y" on the right,
+    small and grey inside the margins. Drawn at save time, when the total page count is known."""
+
+    def __init__(self, *args, dctFooter=None, **kwargs):
+        self._dctFooter = dctFooter or {}
+        self._lstPageStates = []
+        super().__init__(*args, **kwargs)
+
+    def showPage(self):
+        self._lstPageStates.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        intTotal = len(self._lstPageStates)
+        for dctState in self._lstPageStates:
+            self.__dict__.update(dctState)
+            self._fnDrawLine(intTotal)
+            super().showPage()
+        super().save()
+
+    def _fnDrawLine(self, intTotal):
+        w, _ = A4
+        self.saveState()
+        self.setStrokeColor(BORDER_CLR)
+        self.setLineWidth(0.5)
+        self.line(40, 52, w - 40, 52)
+        self.setFont("Helvetica", 7)
+        self.setFillColor(TEXT_MUTED)
+        strLeft = self._dctFooter.get("left", "")
+        if strLeft:
+            self.drawString(40, 40, strLeft)
+        self.drawRightString(w - 40, 40, f"Page {self.getPageNumber()} of {intTotal}")
+        self.restoreState()
+
+
+def fnEsc(value) -> str:
+    """Escape user text for ReportLab Paragraph markup, so & < > print as typed.
+
+    Unescape first, then escape once: text saved by older code may already hold "&amp;" or "&lt;",
+    and escaping that again would print "&amp;" on the page. Both forms print the same way.
+    """
+    return _xml_escape(_html.unescape("" if value is None else str(value)))
+
 
 # ── column registry: maps column key → DB field per module ──────
 MODULE_COLUMN_REGISTRY = {
@@ -104,9 +205,11 @@ class ClsPdfGenerator:
         # Dynamic colours — set from user print settings (loaded lazily)
         self._print_settings = None
         self._column_config = []
-        self.BRAND_DARK   = colors.HexColor(DEF_BRAND_DARK)
-        self.BRAND_ACCENT = colors.HexColor(DEF_BRAND_ACCENT)
+        self._fnSetBrand(DEF_BRAND_DARK, DEF_BRAND_ACCENT)
         self.TABLE_HEADER = colors.HexColor("#1E3A5F")
+        # Draft preview only: unsaved values laid over the saved settings and profile, in memory.
+        self.dctSettingsOverride = None  # print_settings column names -> value
+        self.dctProfileOverride = None   # {"businessName", "phone", "gstin"}
 
     def _setting(self, key, default=None):
         if not self._print_settings:
@@ -115,6 +218,21 @@ class ClsPdfGenerator:
 
     def _setting_bool(self, key, default=True):
         return bool(self._setting(key, default))
+
+    def _image_source(self, raw_path):
+        """A local file path, or a BytesIO for a remote (Supabase) image. None if there is nothing usable."""
+        src = self._asset_path_or_url(raw_path)
+        if not src:
+            return None
+        if src.startswith("http://") or src.startswith("https://"):
+            bytData = fnFetchRemoteImage(src)
+            if not bytData:
+                logger.warning(f"Logo not printed: could not load {src}")
+            return io.BytesIO(bytData) if bytData else None
+        if not Path(src).is_file():
+            logger.warning(f"Logo not printed: file not found on disk ({src})")
+            return None
+        return src
 
     def _asset_path_or_url(self, raw_path):
         """Resolve DB asset value to local absolute path (if possible) or URL."""
@@ -149,36 +267,10 @@ class ClsPdfGenerator:
         txt = str(val or "").strip()
         return txt
 
-    def _build_footer_box(self, elements):
-        """Render txt_footer_custom_html as a filled color box with white text."""
-        footer_extra = self._clean_text(self._setting("txt_footer_custom_html"))
-        if not footer_extra:
-            return
-        stBoxText = ParagraphStyle(
-            "footerBoxText", fontName="Helvetica", fontSize=8,
-            leading=11, textColor=colors.white, alignment=TA_LEFT,
-        )
-        lines = [Paragraph(ln.strip(), stBoxText)
-                 for ln in footer_extra.splitlines() if ln.strip()]
-        if not lines:
-            return
-        elements.append(Spacer(1, 12))
-        box_tbl = Table([[lines]], colWidths=[510])
-        box_tbl.setStyle(TableStyle([
-            ("BACKGROUND",    (0, 0), (-1, -1), self.BRAND_DARK),
-            ("LEFTPADDING",   (0, 0), (-1, -1), 12),
-            ("RIGHTPADDING",  (0, 0), (-1, -1), 12),
-            ("TOPPADDING",    (0, 0), (-1, -1), 10),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
-            ("ROUNDEDCORNERS", [4, 4, 4, 4]),
-            ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
-        ]))
-        elements.append(box_tbl)
-
     def _build_footer_side_flowables(self, styles):
         """Return right-column flowables for free-form text (bank details,
         UPI id, anything). Each line becomes its own Paragraph, so ReportLab's
-        mini-markup (<b>, <i>, <br/>) works the same as txt_footer_custom_html."""
+        mini-markup (<b>, <i>, <br/>) works. Footer Side Note = txt_footer_side_html (bank details, UPI id)."""
         text = self._clean_text(self._setting("txt_footer_side_html"))
         if not text:
             return []
@@ -187,15 +279,17 @@ class ClsPdfGenerator:
             fontSize=8, fontName="Helvetica", textColor=TEXT_MUTED,
             alignment=TA_RIGHT, leading=11,
         )
-        return [Paragraph(ln.strip(), stSide) for ln in text.splitlines() if ln.strip()]
+        return [Paragraph(fnEsc(ln.strip()), stSide) for ln in text.splitlines() if ln.strip()]
 
-    def _build_qr_flowables(self, styles):
+    def _build_qr_flowables(self, styles, blnDetails=False, strBusiness=""):
         """Return right-column flowables for the saved QR image + its label.
-        Empty list if QR is disabled or no image was saved."""
+        Empty list if QR is disabled or no image was saved.
+        blnDetails (quotations): the UPI ID and the business name are printed under the QR."""
         if not self._setting_bool("bln_qr_enabled", False):
             return []
-        qr_path = self._asset_path_or_url(self._setting("vchr_qr_image_path"))
-        if not qr_path:
+        # The QR is made from the saved link at render time (no stored image file).
+        bytQr = fnQrPng(self._setting("vchr_qr_link"))
+        if not bytQr:
             return []
         try:
             stQrLabel = ParagraphStyle(
@@ -204,14 +298,26 @@ class ClsPdfGenerator:
                 alignment=TA_RIGHT, spaceBefore=3,
             )
             label = self._clean_text(self._setting("vchr_qr_label")) or "Scan to Pay"
-            return [Image(qr_path, width=72, height=72, hAlign="RIGHT"), Paragraph(label, stQrLabel)]
+            out = [Image(io.BytesIO(bytQr), width=72, height=72, hAlign="RIGHT")]
+            strLine = label
+            if blnDetails:
+                # Quotations: ONE line under the QR, the same height as the plain label: "Scan to Pay · UPI: <id>".
+                strPayee = fnUpiPayeeId(self._setting("vchr_qr_link"))
+                if strPayee:
+                    strLine = f"{label} · UPI: {strPayee}"
+                fSize = 8.0
+                while fSize > 5.5 and stringWidth(strLine, "Helvetica", fSize) > 205:
+                    fSize -= 0.5  # a very long UPI id shrinks instead of wrapping to a second line
+                stQrLabel = ParagraphStyle("qrLabelOne", parent=stQrLabel, fontSize=fSize)
+            out.append(Paragraph(fnEsc(strLine), stQrLabel))
+            return out
         except Exception:
             return []
 
-    def _build_footer_section(self, elements, styles, terms_heading="Terms & Conditions"):
-        """Two-column footer, matching the Print Model Settings live preview:
-        Terms & footer note on the left; Signature, footer side-note, and QR
-        stacked on the right. Replaces the old single-column vertical flow."""
+    def _build_footer_section(self, elements, styles, terms_heading="Terms & Conditions", *,
+                              blnDetails=False, strBusiness=""):
+        """Two-column footer: terms and footer note on the left; signature, footer side-note and QR on the right.
+        blnDetails (quotations): the QR line also shows the UPI ID. The Extra Footer Info (txt_footer_custom_html) prints in the full-width box (_build_footer_box)."""
         terms_lines = self._footer_terms_lines()
         footer_note = self._clean_text(self._setting("txt_footer_note"))
 
@@ -225,16 +331,18 @@ class ClsPdfGenerator:
         )
         left = []
         if terms_lines:
-            left.append(Paragraph(terms_heading, stTermsHead))
+            left.append(Paragraph(fnEsc(terms_heading), stTermsHead))
             for ln in terms_lines:
-                left.append(Paragraph(f"• {ln}", stTermsItem))
+                left.append(Paragraph(f"• {fnEsc(ln)}", stTermsItem))
             left.append(Spacer(1, 6))
         if footer_note:
-            left.append(Paragraph(footer_note, stTermsItem))
+            left.append(Paragraph(fnEsc(footer_note), stTermsItem))
 
         right = []
+        # Signature: drawn ONLY when a signature image exists (label "Authorized Signature" + the image), for every user.
+        # Then the side note, then the QR (quotations get the one-line "Scan to Pay · UPI: id" under it).
         if self._setting_bool("bln_show_signature", False):
-            sig = self._asset_path_or_url(self._setting("vchr_signature_url"))
+            sig = self._image_source(self._setting("vchr_signature_url"))
             if sig:
                 try:
                     sig_w = float(self._setting("int_signature_width", 180) or 180)
@@ -254,7 +362,7 @@ class ClsPdfGenerator:
         if side_flowables:
             right.extend(side_flowables)
             right.append(Spacer(1, 8))
-        right.extend(self._build_qr_flowables(styles))
+        right.extend(self._build_qr_flowables(styles, blnDetails=blnDetails))
 
         if not left and not right:
             return
@@ -272,6 +380,33 @@ class ClsPdfGenerator:
         ]))
         elements.append(footer_tbl)
 
+    def _build_footer_box(self, elements):
+        """Render Extra Footer Info (txt_footer_custom_html) as a full-width brand-colour box.
+        Nothing is printed when the field is empty."""
+        footer_extra = self._clean_text(self._setting("txt_footer_custom_html"))
+        if not footer_extra:
+            return
+        stBoxText = ParagraphStyle(
+            "footerBoxText", fontName="Helvetica", fontSize=8,
+            leading=11, textColor=self.TEXT_ON_BRAND, alignment=TA_LEFT,
+        )
+        lines = [Paragraph(fnEsc(ln.strip()), stBoxText)
+                 for ln in footer_extra.splitlines() if ln.strip()]
+        if not lines:
+            return
+        elements.append(Spacer(1, 12))
+        box_tbl = Table([[lines]], colWidths=[510])
+        box_tbl.setStyle(TableStyle([
+            ("BACKGROUND",    (0, 0), (-1, -1), self.BRAND_DARK),
+            ("LEFTPADDING",   (0, 0), (-1, -1), 12),
+            ("RIGHTPADDING",  (0, 0), (-1, -1), 12),
+            ("TOPPADDING",    (0, 0), (-1, -1), 10),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+            ("ROUNDEDCORNERS", [4, 4, 4, 4]),
+            ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        elements.append(box_tbl)
+
     def _build_preview_style_header(
         self,
         *,
@@ -282,8 +417,11 @@ class ClsPdfGenerator:
         doc_title,
         doc_number,
         doc_date,
+        blnHideEmpty=False,
+        doc_valid_until=None,
     ):
-        """Build top header block closer to Print Model Settings preview."""
+        """Build top header block closer to Print Model Settings preview.
+        blnHideEmpty: leave out the date / number lines when they are empty (instead of "-")."""
         elements = []
         # Accent top line like preview
         elements.append(HRFlowable(
@@ -293,7 +431,7 @@ class ClsPdfGenerator:
 
         stBiz = ParagraphStyle(
             "pmBiz", parent=styles["Normal"],
-            fontSize=15, fontName="Helvetica-Bold", textColor=self.BRAND_DARK, leading=18,
+            fontSize=15, fontName="Helvetica-Bold", textColor=self.INK_DARK, leading=18,
         )
         stMini = ParagraphStyle(
             "pmMini", parent=styles["Normal"],
@@ -309,7 +447,7 @@ class ClsPdfGenerator:
         stTitle = ParagraphStyle(
             "pmTitle", parent=styles["Normal"],
             fontSize=title_size, leading=title_size + 2,
-            fontName="Helvetica-Bold", textColor=self.BRAND_DARK, alignment=TA_RIGHT,
+            fontName="Helvetica-Bold", textColor=self.INK_DARK, alignment=TA_RIGHT,
             spaceAfter=2,
         )
         stMetaR = ParagraphStyle(
@@ -317,7 +455,7 @@ class ClsPdfGenerator:
             fontSize=8, fontName="Helvetica", textColor=TEXT_MUTED, alignment=TA_RIGHT, leading=10.5,
         )
         left_parts = []
-        logo_path = self._asset_path_or_url(self._setting("vchr_logo_url"))
+        logo_path = self._image_source(self._setting("vchr_logo_url"))
         if logo_path:
             try:
                 lw = float(self._setting("int_logo_width", 150) or 150)
@@ -327,11 +465,11 @@ class ClsPdfGenerator:
                 draw_h = max(20, min(lh, 140))
                 left_parts.append(Image(logo_path, width=draw_w, height=draw_h))
                 left_parts.append(Spacer(1, 4))
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Logo not printed: {e}")
         biz_txt = self._clean_text(business_name)
         if self._setting_bool("bln_show_company_name", True) and biz_txt:
-            left_parts.append(Paragraph(biz_txt.upper(), stBiz))
+            left_parts.append(Paragraph(fnEsc(biz_txt.upper()), stBiz))
 
         contacts = []
         if self._setting_bool("bln_show_phone", True) and phone:
@@ -339,20 +477,26 @@ class ClsPdfGenerator:
         if self._setting_bool("bln_show_email", True) and email:
             contacts.append(str(email))
         if contacts:
-            left_parts.append(Paragraph("   |   ".join(contacts), stMini))
+            left_parts.append(Paragraph(fnEsc("   |   ".join(contacts)), stMini))
 
         header_extra = self._clean_text(self._setting("txt_header_custom_html"))
         if header_extra:
             for ln in header_extra.splitlines():
                 ln = ln.strip()
                 if ln:
-                    left_parts.append(Paragraph(ln, stMini))
+                    left_parts.append(Paragraph(fnEsc(ln), stMini))
 
-        right_parts = [
-            Paragraph(title_text, stTitle),
-            Paragraph(str(doc_date or "-"), stMetaR),
-            Paragraph(f"No: {doc_number or '-'}", stMetaR),
-        ]
+        right_parts = [Paragraph(fnEsc(title_text), stTitle)]
+        if blnHideEmpty:
+            if doc_date:
+                right_parts.append(Paragraph(fnEsc(doc_date), stMetaR))
+            if doc_number:
+                right_parts.append(Paragraph(fnEsc(f"No: {doc_number}"), stMetaR))
+        else:
+            right_parts.append(Paragraph(fnEsc(doc_date or "-"), stMetaR))
+            right_parts.append(Paragraph(fnEsc(f"No: {doc_number or '-'}"), stMetaR))
+        if doc_valid_until:
+            right_parts.append(Paragraph(fnEsc(f"Valid till: {doc_valid_until}"), stMetaR))
 
         header_tbl = Table([[left_parts, right_parts]], colWidths=[280, right_col_w])
         header_tbl.setStyle(TableStyle([
@@ -365,6 +509,16 @@ class ClsPdfGenerator:
         elements.append(header_tbl)
         elements.append(Spacer(1, 8))
         return elements
+
+    def _fnSetBrand(self, strPrimary: str, strAccent: str) -> None:
+        """Brand colours for one render. Fills (table header, footer band) keep the colour and get white or
+        dark text on top (WCAG 4.5:1). Coloured text on white uses the primary darkened only when it is too
+        light to read. Saved colours are never rewritten, and every preset already passes, so presets render as before."""
+        self.BRAND_DARK    = colors.HexColor(strPrimary)
+        self.BRAND_ACCENT  = colors.HexColor(strAccent)
+        self.TABLE_HEADER  = self.BRAND_DARK
+        self.TEXT_ON_BRAND = colors.HexColor(fnTextOnFill(strPrimary))
+        self.INK_DARK      = colors.HexColor(fnInkOnWhite(strPrimary))
 
     async def _load_print_settings(self, strModule="QUOTATION"):
         """Fetch user print-model settings for the given module and set colours."""
@@ -394,14 +548,19 @@ class ClsPdfGenerator:
                 cols_raw = json.loads(cols_raw)
             self._column_config = cols_raw or []
             try:
-                self.BRAND_DARK   = colors.HexColor(row["vchr_primary_color"] or DEF_BRAND_DARK)
-                self.BRAND_ACCENT = colors.HexColor(row["vchr_accent_color"] or DEF_BRAND_ACCENT)
-                self.TABLE_HEADER = self.BRAND_DARK
+                self._fnSetBrand(row["vchr_primary_color"] or DEF_BRAND_DARK, row["vchr_accent_color"] or DEF_BRAND_ACCENT)
             except Exception:
                 pass
+        elif strModule == "QUOTATION":
+            # No saved row (new user): the shared defaults, the same values a new onboarding row gets.
+            self._print_settings = fnDefaultPrintSettings()
+            self._print_settings["__module"] = strModule
+            self._column_config = self._print_settings["jsonb_columns"]
+            self._fnSetBrand(DEFAULT_PRINT_SETTINGS["vchr_primary_color"], DEFAULT_PRINT_SETTINGS["vchr_accent_color"])
         else:
             self._print_settings = {"__module": strModule}
             self._column_config = []
+        if not row:
             # Google-only account that never saved print settings: its sign-in email (often a personal
             # Gmail) must not appear on customer documents. Accounts with a password, or with saved
             # settings, are untouched.
@@ -413,6 +572,15 @@ class ClsPdfGenerator:
                 )
             if blnGoogleOnly:
                 self._print_settings["bln_show_email"] = False
+
+        if self.dctSettingsOverride:
+            # Draft preview: unsaved wizard values in memory only. Nothing is written to the database.
+            self._print_settings = {**(self._print_settings or {}), **self.dctSettingsOverride, "__module": strModule}
+            try:
+                self._fnSetBrand(self._print_settings.get("vchr_primary_color") or DEF_BRAND_DARK,
+                                 self._print_settings.get("vchr_accent_color") or DEF_BRAND_ACCENT)
+            except Exception:
+                pass
 
     # ── dynamic column helpers ──────────────────────────────────
     def _build_dynamic_columns(self, strModule):
@@ -441,7 +609,7 @@ class ClsPdfGenerator:
                 h_align = TA_LEFT
             h_style = ParagraphStyle(
                 f"hdr_{key}", fontName="Helvetica-Bold", fontSize=9,
-                leading=11, textColor=colors.white, alignment=h_align,
+                leading=11, textColor=self.TEXT_ON_BRAND, alignment=h_align,
             )
             labels.append(Paragraph(meta["label"], h_style))
             widths.append(total_w * col["widthPct"] / 100)
@@ -451,7 +619,7 @@ class ClsPdfGenerator:
             col_keys = [first_key]
             h_style = ParagraphStyle(
                 "hdr_fallback", fontName="Helvetica-Bold", fontSize=9,
-                leading=11, textColor=colors.white, alignment=TA_LEFT,
+                leading=11, textColor=self.TEXT_ON_BRAND, alignment=TA_LEFT,
             )
             labels = [Paragraph(registry[first_key]["label"], h_style)]
             widths = [total_w]
@@ -474,6 +642,8 @@ class ClsPdfGenerator:
         registry = MODULE_COLUMN_REGISTRY.get(strModule, {})
         meta = registry.get(key, {})
         db_field = meta.get("db_field")
+        # Quotations leave empty cells blank; other documents keep the "-" placeholder.
+        blnMissing = "" if strModule == "QUOTATION" else "-"
 
         def _get(db_name, *fallbacks):
             """Try DB field name, then pydantic-style names, then fallbacks."""
@@ -502,19 +672,19 @@ class ClsPdfGenerator:
             text = f"{val:g}"
         elif key == "item_name":
             val = _get("vchr_item_name", "strItemName", "name")
-            text = str(val or "-")
+            text = str(val or blnMissing)
         elif key == "item_code":
             val = _get("vchr_item_code", "strItemCode", "code")
-            text = str(val or "-")
+            text = str(val or blnMissing)
         elif key == "unit":
             val = _get("vchr_unit", "strUnit", "unit")
-            text = str(val or "-")
+            text = str(val or blnMissing)
         else:
             # Generic: try db_field then key directly
             val = _get(db_field, key) if db_field else item.get(key, "")
-            text = str(val or "-")
+            text = str(val or blnMissing)
 
-        return Paragraph(text, self._cell_style(key))
+        return Paragraph(fnEsc(text), self._cell_style(key))
 
     # ── canvas: footer on every page ────────────────────────────
     def _draw_footer(self, canvas, doc):
@@ -533,12 +703,16 @@ class ClsPdfGenerator:
         canvas.restoreState()
 
     # ── main quotation builder ──────────────────────────────────
-    async def fnGetQuotationPdf(self, mdlRequest):
-        """Generate a clean, professional quotation PDF."""
+    async def fnGetQuotationPdf(self, mdlRequest, blnLoadProfile=False):
+        """Generate a clean, professional quotation PDF.
+        blnLoadProfile: for a request without a saved quotation (the onboarding preview), take the business
+        name, phone, email and GSTIN from the user's profile. Other callers leave it off, so their output is unchanged.
+        """
         await self._load_print_settings("QUOTATION")
 
         # ── 1. Resolve data ─────────────────────────────────────
         strBusinessName = strEmail = strShopPhoneNumber = strShopGstNumber = ""
+        datValidUntil = None
 
         if mdlRequest.intQuotationId:
             async with self.objPool.acquire() as conn:
@@ -552,7 +726,9 @@ class ClsPdfGenerator:
                         q.dat_quotation_date,
                         q.vchr_customer_name,
                         q.vchr_customer_phone,
-                        q.txt_customer_address
+                        q.txt_customer_address,
+                        q.dbl_tax_percent,
+                        q.dat_valid_until
                     FROM tbl_quotation q
                     LEFT JOIN tbl_user u ON q.fk_bint_user_id = u.pk_bint_user_id
                     WHERE q.pk_bint_quotation_id = $1
@@ -582,6 +758,8 @@ class ClsPdfGenerator:
                 strShopGstNumber   = rstQuotationHeader["vchr_gst_number"]
                 strQuotationNumber = rstQuotationHeader["vchr_quotation_number"]
                 strQuotationDate   = rstQuotationHeader["dat_quotation_date"]
+                datValidUntil      = rstQuotationHeader["dat_valid_until"]
+                dblTaxPct          = float(rstQuotationHeader["dbl_tax_percent"] or 0)
         else:
             dctItems = (
                 [item.model_dump() for item in mdlRequest.lstItems]
@@ -593,6 +771,25 @@ class ClsPdfGenerator:
             strCustomerAddress = mdlRequest.strCustomerAddress
             strQuotationDate   = mdlRequest.strQuotationDate
             strQuotationNumber = mdlRequest.strQuotationNumber
+            dblTaxPct          = float(mdlRequest.dblTaxPercent or 0)
+            if blnLoadProfile:
+                async with self.objPool.acquire() as conn:
+                    rstProfile = await conn.fetchrow(
+                        "SELECT vchr_business_name, vchr_email, vchr_phone, vchr_gst_number "
+                        "FROM tbl_user WHERE pk_bint_user_id = $1",
+                        self.intUserId,
+                    )
+                if rstProfile:
+                    strBusinessName    = rstProfile["vchr_business_name"] or ""
+                    strEmail           = rstProfile["vchr_email"] or ""
+                    strShopPhoneNumber = rstProfile["vchr_phone"] or ""
+                    strShopGstNumber   = rstProfile["vchr_gst_number"] or ""
+
+        if self.dctProfileOverride:
+            # Draft preview: business details as typed in the wizard (not saved yet).
+            strBusinessName    = self.dctProfileOverride.get("businessName", strBusinessName)
+            strShopPhoneNumber = self.dctProfileOverride.get("phone", strShopPhoneNumber)
+            strShopGstNumber   = self.dctProfileOverride.get("gstin", strShopGstNumber)
 
         # ── 2. PDF setup ────────────────────────────────────────
         buffer = io.BytesIO()
@@ -615,7 +812,9 @@ class ClsPdfGenerator:
             email=strEmail,
             doc_title=doc_title,
             doc_number=strQuotationNumber,
-            doc_date=strQuotationDate,
+            doc_date=f"Date: {fnFormatDocDate(strQuotationDate)}" if strQuotationDate else None,
+            blnHideEmpty=True,
+            doc_valid_until=fnValidTillDisplay(datValidUntil, strQuotationDate) or None,
         ))
 
         # ── reusable styles ─────────────────────────────────────
@@ -657,7 +856,7 @@ class ClsPdfGenerator:
         billto_lbl = ParagraphStyle(
             "qBillLbl", parent=styles["Normal"],
             fontSize=9, fontName="Helvetica-Bold",
-            textColor=self.BRAND_DARK, spaceAfter=4,
+            textColor=self.INK_DARK, spaceAfter=4,
         )
         billto_txt = ParagraphStyle(
             "qBillTxt", parent=styles["Normal"],
@@ -666,11 +865,11 @@ class ClsPdfGenerator:
         )
         elements.append(Paragraph("Bill To", billto_lbl))
         if strCustomerName:
-            elements.append(Paragraph(str(strCustomerName), billto_txt))
+            elements.append(Paragraph(fnEsc(strCustomerName), billto_txt))
         if self._setting_bool("bln_show_phone", True) and strCustomerPhone:
-            elements.append(Paragraph(f"Phone: {strCustomerPhone}", billto_txt))
+            elements.append(Paragraph(fnEsc(f"Phone: {strCustomerPhone}"), billto_txt))
         if self._setting_bool("bln_show_address", True) and strCustomerAddress:
-            elements.append(Paragraph(str(strCustomerAddress), billto_txt))
+            elements.append(Paragraph(fnEsc(strCustomerAddress), billto_txt))
         elements.append(Spacer(1, 10))
 
         # ── divider ─────────────────────────────────────────────
@@ -687,8 +886,9 @@ class ClsPdfGenerator:
 
         for item in dctItems:
             row = [self._extract_cell("QUOTATION", k, item) for k in col_keys]
-            qty = float(item.get("dbl_quantity", 0))
-            price = float(item.get("dbl_unit_price", 0))
+            # Saved items use snake_case columns; the preview request uses camelCase.
+            qty = float(item.get("dbl_quantity", item.get("dblQuantity", 0)) or 0)
+            price = float(item.get("dbl_unit_price", item.get("dblUnitPrice", 0)) or 0)
             grand_total += qty * price
             tbl_data.append(row)
 
@@ -701,7 +901,7 @@ class ClsPdfGenerator:
         tbl_style_rules = [
             # header
             ("BACKGROUND",    (0, 0), (-1, 0), self.TABLE_HEADER),
-            ("TEXTCOLOR",     (0, 0), (-1, 0), colors.white),
+            ("TEXTCOLOR",     (0, 0), (-1, 0), self.TEXT_ON_BRAND),
             ("FONTNAME",      (0, 0), (-1, 0), "Helvetica-Bold"),
             ("FONTSIZE",      (0, 0), (-1, 0), 9),
             ("TOPPADDING",    (0, 0), (-1, 0), 10),
@@ -730,20 +930,39 @@ class ClsPdfGenerator:
         elements.append(tbl)
         elements.append(Spacer(1, 10))
 
-        # right-side grand total box (preview-style)
-        if show_grand_total:
+        # right-side totals box (preview-style). Subtotal and GST rows show only when tax is on and above 0;
+        # with no tax the box is just the grand total, as before.
+        dblSubtotal = round(grand_total, 2)
+        dblTaxAmount = round(dblSubtotal * dblTaxPct / 100, 2)
+        blnShowTaxRows = self._setting_bool("bln_show_tax", True) and dblTaxAmount > 0
+        dblGrandTotal = round(dblSubtotal + dblTaxAmount, 2) if blnShowTaxRows else dblSubtotal
+        if show_grand_total or blnShowTaxRows:
             gt_style = ParagraphStyle(
                 "qGt", parent=styles["Normal"],
-                fontSize=10, fontName="Helvetica-Bold", textColor=self.BRAND_DARK, alignment=TA_RIGHT,
+                fontSize=10, fontName="Helvetica-Bold", textColor=self.INK_DARK, alignment=TA_RIGHT,
             )
             gt_label_style = ParagraphStyle(
                 "qGtL", parent=styles["Normal"],
                 fontSize=10, fontName="Helvetica-Bold", textColor=TEXT_DARK, alignment=TA_LEFT,
             )
-            gt_box = Table([[
-                Paragraph("Grand Total", gt_label_style),
-                Paragraph(f"{RUPEE} {grand_total:,.2f}", gt_style),
-            ]], colWidths=[120, 110])
+            stSumL = ParagraphStyle(
+                "qSumL", parent=styles["Normal"],
+                fontSize=9, fontName="Helvetica", textColor=TEXT_DARK, alignment=TA_LEFT,
+            )
+            stSumR = ParagraphStyle(
+                "qSumR", parent=styles["Normal"],
+                fontSize=9, fontName="Helvetica", textColor=TEXT_DARK, alignment=TA_RIGHT,
+            )
+            lstBox = []
+            if blnShowTaxRows:
+                if self._setting_bool("bln_show_subtotal", True):
+                    lstBox.append([Paragraph("Subtotal", stSumL), Paragraph(f"{RUPEE} {dblSubtotal:,.2f}", stSumR)])
+                lstBox.append([Paragraph(f"GST @ {dblTaxPct:g}%", stSumL),
+                               Paragraph(f"{RUPEE} {dblTaxAmount:,.2f}", stSumR)])
+            if show_grand_total:
+                lstBox.append([Paragraph("Grand Total", gt_label_style),
+                               Paragraph(f"{RUPEE} {dblGrandTotal:,.2f}", gt_style)])
+            gt_box = Table(lstBox, colWidths=[120, 110])
             gt_box.setStyle(TableStyle([
                 ("ALIGN", (0, 0), (-1, -1), "LEFT"),
                 ("BOX", (0, 0), (-1, -1), 0.6, BORDER_CLR),
@@ -766,15 +985,18 @@ class ClsPdfGenerator:
         else:
             elements.append(Spacer(1, 22))
 
-        # ── footer: two-column layout (terms/note left, signature/side-note/QR right) ──
-        self._build_footer_section(elements, styles)
+        # ── footer: terms/bank left; QR (UPI ID, business, amount) and signature right; at the foot of the last page
+        self._build_footer_section(elements, styles, blnDetails=True, strBusiness=strBusinessName)
         self._build_footer_box(elements)
 
-        # ── 3. Build with header/footer on every page ───────────
-        def on_page(cvs, doc_ref):
-            self._draw_footer(cvs, doc_ref)
-
-        doc.build(elements, onFirstPage=on_page, onLaterPages=on_page)
+        # ── 3. Build: thin rule, phone (and email) and "Page x of y" on every page ──
+        lstContact = []
+        if self._setting_bool("bln_show_phone", True) and strShopPhoneNumber:
+            lstContact.append(f"Phone: {strShopPhoneNumber}")
+        if self._setting_bool("bln_show_email", True) and strEmail:
+            lstContact.append(str(strEmail))
+        dctChrome = {"left": "   |   ".join(lstContact)}
+        doc.build(elements, canvasmaker=partial(_PageNumberCanvas, dctFooter=dctChrome))
         buffer.seek(0)
 
         return StreamingResponse(
@@ -932,21 +1154,21 @@ class ClsPdfGenerator:
         if self._setting_bool("bln_show_company_name", True):
             biz_text = self._clean_text(strBusinessName)
             if biz_text:
-                from_col.append(Paragraph(biz_text.upper(), stName))
+                from_col.append(Paragraph(fnEsc(biz_text.upper()), stName))
         if self._setting_bool("bln_show_phone", True) and strShopPhoneNumber:
-            from_col.append(Paragraph(f"Phone: {strShopPhoneNumber}", stDetail))
+            from_col.append(Paragraph(fnEsc(f"Phone: {strShopPhoneNumber}"), stDetail))
         if self._setting_bool("bln_show_email", True) and strEmail:
-            from_col.append(Paragraph(f"Email: {strEmail}", stDetail))
+            from_col.append(Paragraph(fnEsc(f"Email: {strEmail}"), stDetail))
         if strShopGstNumber:
-            from_col.append(Paragraph(f"GST: {strShopGstNumber}", stDetail))
+            from_col.append(Paragraph(fnEsc(f"GST: {strShopGstNumber}"), stDetail))
 
         to_col = []
         to_col.append(Paragraph("BILL TO", stLabelRight))
-        to_col.append(Paragraph(strCustomerName or "-", stNameRight))
+        to_col.append(Paragraph(fnEsc(strCustomerName or "-"), stNameRight))
         if self._setting_bool("bln_show_phone", True) and strCustomerPhone:
-            to_col.append(Paragraph(f"Phone: {strCustomerPhone}", stDetailRight))
+            to_col.append(Paragraph(fnEsc(f"Phone: {strCustomerPhone}"), stDetailRight))
         if self._setting_bool("bln_show_address", True) and strCustomerAddress:
-            to_col.append(Paragraph(strCustomerAddress, stDetailRight))
+            to_col.append(Paragraph(fnEsc(strCustomerAddress), stDetailRight))
 
         addr_table = Table(
             [[from_col, to_col]],
@@ -973,16 +1195,16 @@ class ClsPdfGenerator:
         meta_rows = [
             [
                 Paragraph("Invoice No.", stMetaLabel),
-                Paragraph(str(strInvoiceNumber or "-"), stMetaVal),
+                Paragraph(fnEsc(strInvoiceNumber or "-"), stMetaVal),
                 Paragraph("Invoice Date", stMetaLabel),
-                Paragraph(str(strInvoiceDate or "-"), stMetaVal),
+                Paragraph(fnEsc(strInvoiceDate or "-"), stMetaVal),
             ],
         ]
         # second row: due date + payment status (if from DB)
         if strDueDate or strPaymentStatus:
             meta_rows.append([
                 Paragraph("Due Date", stMetaLabel),
-                Paragraph(str(strDueDate or "-"), stMetaVal),
+                Paragraph(fnEsc(strDueDate or "-"), stMetaVal),
                 Paragraph("Status", stMetaLabel),
                 Paragraph(
                     str(strPaymentStatus or "-").upper(), ParagraphStyle(
@@ -1047,14 +1269,14 @@ class ClsPdfGenerator:
         stTotalVal = ParagraphStyle(
             "iTotVal", parent=styles["Normal"],
             fontSize=10, fontName="Helvetica-Bold",
-            textColor=self.BRAND_DARK, alignment=TA_RIGHT,
+            textColor=self.INK_DARK, alignment=TA_RIGHT,
         )
 
         # helper to build a summary row with label+value in last 2 columns
         nc = len(col_keys)
         def _sum_row(label_para, val_para):
             if nc < 2:
-                return [Paragraph(f"{label_para.getPlainText()}: {val_para.getPlainText()}", stSumVal)]
+                return [Paragraph(f"{fnEsc(label_para.getPlainText())}: {fnEsc(val_para.getPlainText())}", stSumVal)]
             r = [""] * nc
             r[-2] = label_para
             r[-1] = val_para
@@ -1106,7 +1328,7 @@ class ClsPdfGenerator:
         tbl_style_rules = [
             # header
             ("BACKGROUND",    (0, 0), (-1, 0), self.TABLE_HEADER),
-            ("TEXTCOLOR",     (0, 0), (-1, 0), colors.white),
+            ("TEXTCOLOR",     (0, 0), (-1, 0), self.TEXT_ON_BRAND),
             ("FONTNAME",      (0, 0), (-1, 0), "Helvetica-Bold"),
             ("FONTSIZE",      (0, 0), (-1, 0), 9),
             ("TOPPADDING",    (0, 0), (-1, 0), 10),
@@ -1163,7 +1385,7 @@ class ClsPdfGenerator:
                 textColor=TEXT_DARK, spaceAfter=8, leading=12,
             )
             elements.append(Paragraph("NOTES", stNotesLabel))
-            elements.append(Paragraph(strNotes, stNotesBody))
+            elements.append(Paragraph(fnEsc(strNotes), stNotesBody))
             elements.append(Spacer(1, 10))
 
         # ── footer: two-column layout (terms/note left, signature/side-note/QR right) ──
@@ -1339,7 +1561,7 @@ class ClsPdfGenerator:
         billto_lbl = ParagraphStyle(
             "wBillLbl", parent=styles["Normal"],
             fontSize=9, fontName="Helvetica-Bold",
-            textColor=self.BRAND_DARK, spaceAfter=4,
+            textColor=self.INK_DARK, spaceAfter=4,
         )
         billto_txt = ParagraphStyle(
             "wBillTxt", parent=styles["Normal"],
@@ -1348,11 +1570,11 @@ class ClsPdfGenerator:
         )
         elements.append(Paragraph("Bill To", billto_lbl))
         if strCustomerName:
-            elements.append(Paragraph(str(strCustomerName), billto_txt))
+            elements.append(Paragraph(fnEsc(strCustomerName), billto_txt))
         if self._setting_bool("bln_show_phone", True) and strCustomerPhone:
-            elements.append(Paragraph(f"Phone: {strCustomerPhone}", billto_txt))
+            elements.append(Paragraph(fnEsc(f"Phone: {strCustomerPhone}"), billto_txt))
         if self._setting_bool("bln_show_address", True) and strCustomerAddress:
-            elements.append(Paragraph(str(strCustomerAddress), billto_txt))
+            elements.append(Paragraph(fnEsc(strCustomerAddress), billto_txt))
         elements.append(Spacer(1, 10))
 
         stMetaLabel = ParagraphStyle(
@@ -1369,9 +1591,9 @@ class ClsPdfGenerator:
         meta_tbl = Table(
             [[
                 Paragraph("Certificate No.", stMetaLabel),
-                Paragraph(str(strCertificateNumber or "-"), stMetaVal),
+                Paragraph(fnEsc(strCertificateNumber or "-"), stMetaVal),
                 Paragraph("Installation Date", stMetaLabel),
-                Paragraph(str(strImplementationDate or "-"), stMetaVal),
+                Paragraph(fnEsc(strImplementationDate or "-"), stMetaVal),
             ]],
             colWidths=[90, 170, 110, 140],
         )
@@ -1389,7 +1611,7 @@ class ClsPdfGenerator:
         doc_ref_table = Table(
             [[
                 Paragraph(strDocLabel, stMetaLabel),
-                Paragraph(str(strDocValue), stMetaVal),
+                Paragraph(fnEsc(strDocValue), stMetaVal),
             ]],
             colWidths=[90, 420],
         )
@@ -1423,7 +1645,7 @@ class ClsPdfGenerator:
         tbl = Table(tbl_data, colWidths=col_widths, repeatRows=1)
         tbl_style_rules = [
             ("BACKGROUND",    (0, 0), (-1, 0), self.TABLE_HEADER),
-            ("TEXTCOLOR",     (0, 0), (-1, 0), colors.white),
+            ("TEXTCOLOR",     (0, 0), (-1, 0), self.TEXT_ON_BRAND),
             ("FONTNAME",      (0, 0), (-1, 0), "Helvetica-Bold"),
             ("FONTSIZE",      (0, 0), (-1, 0), 9),
             ("TOPPADDING",    (0, 0), (-1, 0), 10),
@@ -1513,13 +1735,13 @@ class ClsPdfGenerator:
             textColor=TEXT_DARK, spaceAfter=10, leading=13,
         )
         elements.append(Paragraph("RECEIVED FROM", stLabel))
-        elements.append(Paragraph(self._clean_text(rstReceipt["vchr_received_from"]) or "-", stValue))
+        elements.append(Paragraph(fnEsc(self._clean_text(rstReceipt["vchr_received_from"]) or "-"), stValue))
 
         # ── Amount (numeral + words), boxed ──
         dblAmount = float(rstReceipt["dbl_amount_paid"])
         stAmountBig = ParagraphStyle(
             "rcAmountBig", parent=styles["Normal"], fontSize=18, fontName="Helvetica-Bold",
-            textColor=self.BRAND_DARK,
+            textColor=self.INK_DARK,
         )
         stAmountWords = ParagraphStyle(
             "rcAmountWords", parent=styles["Normal"], fontSize=9, fontName="Helvetica-Oblique",
@@ -1551,7 +1773,7 @@ class ClsPdfGenerator:
         strPaymentFor = self._clean_text(rstReceipt["txt_payment_for"])
         if strPaymentFor and blnShowPaymentFor:
             elements.append(Paragraph("FOR PAYMENT OF", stLabel))
-            elements.append(Paragraph(strPaymentFor, stValue))
+            elements.append(Paragraph(fnEsc(strPaymentFor), stValue))
 
         # ── Payment mode — just the mode that was actually used ──
         if blnShowPaymentMode:
@@ -1568,7 +1790,7 @@ class ClsPdfGenerator:
         # ── Received By (left) + Amount Due/Paid/Balance box (right) ──
         left_col = []
         if self._clean_text(rstReceipt["vchr_received_by"]):
-            left_col = [Paragraph("RECEIVED BY", stLabel), Paragraph(rstReceipt["vchr_received_by"], stValue)]
+            left_col = [Paragraph("RECEIVED BY", stLabel), Paragraph(fnEsc(rstReceipt["vchr_received_by"]), stValue)]
 
         right_col = [Paragraph("", stValue)]
         if blnShowAmountSummary:

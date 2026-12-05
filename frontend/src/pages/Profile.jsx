@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { User, Mail, Building2, Phone, MapPin, Lock, LogOut, Loader2, Pencil, Check, X } from "lucide-react";
 import authService from "@/services/authServices";
 import userService from "@/services/userService";
+import BusinessSettings from "@/components/setup/BusinessSettings";
 
 export default function Profile() {
   const userInfo = authService.getCurrentUser();
@@ -312,6 +313,9 @@ export default function Profile() {
           </div>
         )}
       </div>
+
+      {/* Business settings: same forms as the setup wizard */}
+      <BusinessSettings />
 
       {/* Logout */}
       <button

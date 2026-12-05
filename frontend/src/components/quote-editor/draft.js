@@ -8,6 +8,11 @@ export const IMPORTED_KEY = "qp_imported";
 export const DRAFT_VERSION = 1;
 export const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_ITEMS = 50;
+// GST % a visitor can pick. Visitors are anonymous, so the editor cannot read the account's global
+// default (tbl_settings default_tax_percent, 18); this mirrors it.
+export const GST_CHOICES = [0, 5, 12, 18, 28];
+export const DEFAULT_TAX_PERCENT = 18;
+export const taxOf = (dblSubtotal, dblPercent) => Math.round((dblSubtotal * dblPercent) / 100 * 100) / 100;
 const MAX_IMPORTED_IDS = 30;
 
 const objMemory = {};
@@ -78,6 +83,7 @@ export const emptyDraft = (strTrade = "", lstItems = []) => ({
   business: "",
   customerName: "",
   customerPhone: "",
+  taxPercent: DEFAULT_TAX_PERCENT,
   items: lstItems,
   dirty: false,
   savedAt: Date.now(),
@@ -103,6 +109,7 @@ export function sanitizeDraft(raw) {
     business: clip(raw.business, 200),
     customerName: clip(raw.customerName, 200),
     customerPhone: clip(raw.customerPhone, 20),
+    taxPercent: GST_CHOICES.includes(Number(raw.taxPercent)) ? Number(raw.taxPercent) : DEFAULT_TAX_PERCENT,
     items: lstItems,
     dirty: raw.dirty === true,
     savedAt: Number(raw.savedAt) || Date.now(),
